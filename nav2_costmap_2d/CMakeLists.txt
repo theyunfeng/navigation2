@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.5)
 project(nav2_costmap_2d)
 
 find_package(ament_cmake REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(laser_geometry REQUIRED)
 find_package(map_msgs REQUIRED)
@@ -54,6 +55,7 @@ target_include_directories(nav2_costmap_2d_core
 )
 
 set(dependencies
+  builtin_interfaces
   geometry_msgs
   laser_geometry
   map_msgs

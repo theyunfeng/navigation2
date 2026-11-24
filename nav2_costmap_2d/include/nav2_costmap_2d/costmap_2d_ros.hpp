@@ -50,6 +50,8 @@
 #include "nav2_costmap_2d/clear_costmap_service.hpp"
 #include "nav2_costmap_2d/layered_costmap.hpp"
 #include "nav2_costmap_2d/layer.hpp"
+#include "nav2_costmap_2d/versioned_keepout.hpp"
+#include "std_msgs/msg/header.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "pluginlib/class_loader.hpp"
 #include "tf2/convert.h"
@@ -181,11 +183,8 @@ public:
    */
   void resetLayers();
 
-  /** @brief Same as getLayeredCostmap()->isCurrent(). */
-  bool isCurrent()
-  {
-    return layered_costmap_->isCurrent();
-  }
+  /** @brief Includes pending AGV constraint updates when versioning is configured. */
+  bool isCurrent();
 
   /**
    * @brief Get the pose of the robot in the global frame of the costmap
@@ -338,6 +337,7 @@ protected:
   std::unique_ptr<Costmap2DPublisher> costmap_publisher_{nullptr};
 
   rclcpp::Subscription<geometry_msgs::msg::Polygon>::SharedPtr footprint_sub_;
+
   rclcpp::Subscription<rcl_interfaces::msg::ParameterEvent>::SharedPtr parameter_sub_;
 
   // Dedicated callback group and executor for tf timer_interface and message fillter
@@ -412,6 +412,16 @@ protected:
    */
   rcl_interfaces::msg::SetParametersResult
   dynamicParametersCallback(std::vector<rclcpp::Parameter> parameters);
+
+  // 可选 AGV 约束模式：暂存数据与当前约束由 combined costmap 互斥锁保护。
+  std::shared_ptr<VersionedKeepout> versioned_keepout_;
+  rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr versioned_footprint_sub_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Header>::SharedPtr constraints_applied_pub_;
+  geometry_msgs::msg::PolygonStamped::ConstSharedPtr pending_footprint_;
+  builtin_interfaces::msg::Time constraints_revision_, published_revision_;
+  bool constraints_ready_{false};
+  void publishConstraintsApplied(const builtin_interfaces::msg::Time & revision);
+  void applyRobotFootprint(const std::vector<geometry_msgs::msg::Point> & points);
 };
 
 }  // namespace nav2_costmap_2d

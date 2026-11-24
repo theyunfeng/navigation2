@@ -49,6 +49,8 @@
 #include "nav2_util/node_utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "tf2_ros/create_timer_ros.h"
+#include <algorithm>
+#include <cmath>
 #include "nav2_util/robot_utils.hpp"
 #include "rcl_interfaces/msg/set_parameters_result.hpp"
 
@@ -221,16 +223,58 @@ Costmap2DROS::on_configure(const rclcpp_lifecycle::State & /*state*/)
       layered_costmap_.get(), filter_names_[i], tf_buffer_.get(),
       shared_from_this(), callback_group_);
 
+    if (auto keepout = std::dynamic_pointer_cast<VersionedKeepout>(filter)) {
+      const auto parameter = filter_names_[i] + ".agv_confirm_constraints";
+      nav2_util::declare_parameter_if_not_declared(
+        shared_from_this(), parameter, rclcpp::ParameterValue(false));
+      if (get_parameter(parameter).as_bool()) {
+        if (versioned_keepout_) {
+          throw std::invalid_argument("Only one keepout filter may confirm AGV constraints");
+        }
+        keepout->enableVersioning();
+        versioned_keepout_ = std::move(keepout);
+      }
+    }
+
     lock.unlock();
 
     RCLCPP_INFO(get_logger(), "Initialized costmap filter \"%s\"", filter_names_[i].c_str());
   }
 
   // Create the publishers and subscribers
-  footprint_sub_ = create_subscription<geometry_msgs::msg::Polygon>(
-    "footprint",
-    rclcpp::SystemDefaultsQoS(),
-    std::bind(&Costmap2DROS::setRobotFootprintPolygon, this, std::placeholders::_1));
+  if (versioned_keepout_) {
+    auto qos = rclcpp::QoS(1).reliable().transient_local();
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = callback_group_;
+    versioned_footprint_sub_ = create_subscription<geometry_msgs::msg::PolygonStamped>(
+      "agv_bypass_footprint", qos,
+      [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
+        const auto & revision = msg->header.stamp;
+        if (msg->header.frame_id != robot_base_frame_ || revision.sec < 0 ||
+          revision.nanosec >= 1000000000U || revision == builtin_interfaces::msg::Time{} ||
+          msg->polygon.points.size() < 3U || !std::all_of(
+            msg->polygon.points.begin(), msg->polygon.points.end(),
+            [](const auto & point) {
+              return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+            }))
+        {
+          return;
+        }
+        std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+        if (!pending_footprint_ ||
+          rclcpp::Time(revision) > rclcpp::Time(pending_footprint_->header.stamp))
+        {
+          pending_footprint_ = std::move(msg);
+        }
+      }, options);
+    constraints_applied_pub_ = create_publisher<std_msgs::msg::Header>(
+      "agv_bypass_constraints_applied", qos);
+  } else {
+    footprint_sub_ = create_subscription<geometry_msgs::msg::Polygon>(
+      "footprint",
+      rclcpp::SystemDefaultsQoS(),
+      std::bind(&Costmap2DROS::setRobotFootprintPolygon, this, std::placeholders::_1));
+  }
 
   footprint_pub_ = create_publisher<geometry_msgs::msg::PolygonStamped>(
     "published_footprint", rclcpp::SystemDefaultsQoS());
@@ -242,11 +286,11 @@ Costmap2DROS::on_configure(const rclcpp_lifecycle::State & /*state*/)
 
   // Set the footprint
   if (use_radius_) {
-    setRobotFootprint(makeFootprintFromRadius(robot_radius_));
+    applyRobotFootprint(makeFootprintFromRadius(robot_radius_));
   } else {
     std::vector<geometry_msgs::msg::Point> new_footprint;
     makeFootprintFromString(footprint_, new_footprint);
-    setRobotFootprint(new_footprint);
+    applyRobotFootprint(new_footprint);
   }
 
   // Add cleaning service
@@ -265,6 +309,9 @@ Costmap2DROS::on_activate(const rclcpp_lifecycle::State & /*state*/)
 
   costmap_publisher_->on_activate();
   footprint_pub_->on_activate();
+  if (constraints_applied_pub_) {
+    constraints_applied_pub_->on_activate();
+  }
 
   // First, make sure that the transform between the robot base frame
   // and the global frame is available
@@ -322,6 +369,15 @@ Costmap2DROS::on_deactivate(const rclcpp_lifecycle::State & /*state*/)
 
   costmap_publisher_->on_deactivate();
   footprint_pub_->on_deactivate();
+  if (constraints_applied_pub_) {
+    {
+      std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+      constraints_revision_ = builtin_interfaces::msg::Time{};
+      constraints_ready_ = false;
+    }
+    publishConstraintsApplied(builtin_interfaces::msg::Time{});
+    constraints_applied_pub_->on_deactivate();
+  }
 
   return nav2_util::CallbackReturn::SUCCESS;
 }
@@ -331,6 +387,11 @@ Costmap2DROS::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
 {
   RCLCPP_INFO(get_logger(), "Cleaning up");
 
+  versioned_footprint_sub_.reset();
+  executor_thread_.reset();
+  constraints_applied_pub_.reset();
+  versioned_keepout_.reset();
+  pending_footprint_.reset();
   layered_costmap_.reset();
 
   tf_listener_.reset();
@@ -341,8 +402,6 @@ Costmap2DROS::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
 
   costmap_publisher_.reset();
   clear_costmap_service_.reset();
-
-  executor_thread_.reset();
   return nav2_util::CallbackReturn::SUCCESS;
 }
 
@@ -424,6 +483,14 @@ Costmap2DROS::getParameters()
 
 void
 Costmap2DROS::setRobotFootprint(const std::vector<geometry_msgs::msg::Point> & points)
+{
+  if (!versioned_keepout_) {
+    applyRobotFootprint(points);
+  }
+}
+
+void
+Costmap2DROS::applyRobotFootprint(const std::vector<geometry_msgs::msg::Point> & points)
 {
   unpadded_footprint_ = points;
   padded_footprint_ = points;
@@ -523,7 +590,37 @@ Costmap2DROS::updateMap()
       const double & x = pose.pose.position.x;
       const double & y = pose.pose.position.y;
       const double yaw = tf2::getYaw(pose.pose.orientation);
-      layered_costmap_->updateMap(x, y, yaw);
+      if (versioned_keepout_) {
+        builtin_interfaces::msg::Time confirmed_revision;
+        {
+          // 与 Smac 规划器共用网格锁，外廓、掩码及膨胀在一次地图更新完成后一起可见。
+          std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+          if (pending_footprint_ && versioned_keepout_->applyMask(pending_footprint_->header.stamp))
+          {
+            std::vector<geometry_msgs::msg::Point> points;
+            points.reserve(pending_footprint_->polygon.points.size());
+            for (const auto & point : pending_footprint_->polygon.points) {
+              points.push_back(toPoint(point));
+            }
+            // mask 更新不必让相同外廓触发全图重膨胀。
+            if (use_radius_ || points != unpadded_footprint_) {
+              use_radius_ = false;
+              applyRobotFootprint(points);
+            }
+            constraints_revision_ = pending_footprint_->header.stamp;
+          }
+          layered_costmap_->updateMap(x, y, yaw);
+          constraints_ready_ = constraints_revision_ != builtin_interfaces::msg::Time{} &&
+            pending_footprint_ && pending_footprint_->header.stamp == constraints_revision_ &&
+            versioned_keepout_->maskApplied(constraints_revision_) && layered_costmap_->isCurrent();
+          if (constraints_ready_) {
+            confirmed_revision = constraints_revision_;
+          }
+        }
+        publishConstraintsApplied(confirmed_revision);
+      } else {
+        layered_costmap_->updateMap(x, y, yaw);
+      }
 
       auto footprint = std::make_unique<geometry_msgs::msg::PolygonStamped>();
       footprint->header = pose.header;
@@ -532,7 +629,39 @@ Costmap2DROS::updateMap()
       RCLCPP_DEBUG(get_logger(), "Publishing footprint");
       footprint_pub_->publish(std::move(footprint));
       initialized_ = true;
+      return;
     }
+  }
+  if (versioned_keepout_) {
+    {
+      std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+      constraints_ready_ = false;
+    }
+    publishConstraintsApplied(builtin_interfaces::msg::Time{});
+  }
+}
+
+bool
+Costmap2DROS::isCurrent()
+{
+  if (!versioned_keepout_) {
+    return layered_costmap_->isCurrent();
+  }
+  std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+  return !stop_updates_ && !stopped_ && constraints_ready_ &&
+    pending_footprint_ && pending_footprint_->header.stamp == constraints_revision_ &&
+    versioned_keepout_->maskApplied(constraints_revision_) && layered_costmap_->isCurrent();
+}
+
+void
+Costmap2DROS::publishConstraintsApplied(const builtin_interfaces::msg::Time & revision)
+{
+  if (constraints_applied_pub_->is_activated() && published_revision_ != revision) {
+    std_msgs::msg::Header ack;
+    ack.frame_id = global_frame_;
+    ack.stamp = revision;
+    constraints_applied_pub_->publish(ack);
+    published_revision_ = revision;
   }
 }
 
@@ -618,6 +747,11 @@ void
 Costmap2DROS::resetLayers()
 {
   Costmap2D * top = layered_costmap_->getCostmap();
+  std::unique_lock<Costmap2D::mutex_t> constraints_lock;
+  if (versioned_keepout_) {
+    constraints_lock = std::unique_lock<Costmap2D::mutex_t>(*top->getMutex());
+    constraints_ready_ = false;
+  }
   top->resetMap(0, 0, top->getSizeInCellsX(), top->getSizeInCellsY());
 
   // Reset each of the plugins
@@ -664,6 +798,17 @@ Costmap2DROS::dynamicParametersCallback(std::vector<rclcpp::Parameter> parameter
   auto result = rcl_interfaces::msg::SetParametersResult();
   bool resize_map = false;
   std::lock_guard<std::mutex> lock_reinit(_dynamic_parameter_mutex);
+
+  if (versioned_keepout_ && std::any_of(parameters.begin(), parameters.end(), [](const auto & parameter) {
+      const auto & name = parameter.get_name();
+      return name == "footprint" || name == "footprint_padding" || name == "robot_radius" ||
+        name == "robot_base_frame" || name == "global_frame";
+    }))
+  {
+    result.successful = false;
+    result.reason = "Versioned keepout requires a paired footprint and fixed frames";
+    return result;
+  }
 
   for (auto parameter : parameters) {
     const auto & type = parameter.get_type();

@@ -46,6 +46,8 @@
 #include "rclcpp/rclcpp.hpp"
 #include "nav2_msgs/msg/costmap_filter_info.hpp"
 
+#include "nav2_costmap_2d/versioned_keepout.hpp"
+
 namespace nav2_costmap_2d
 {
 
@@ -54,13 +56,18 @@ namespace nav2_costmap_2d
  * @brief Reads in a keepout mask and marks keepout regions in the map
  * to prevent planning or control in restricted areas
  */
-class KeepoutFilter : public CostmapFilter
+class KeepoutFilter : public CostmapFilter, public VersionedKeepout
 {
 public:
   /**
    * @brief A constructor
    */
   KeepoutFilter();
+
+  void enableVersioning() override {versioned_ = true;}
+  bool versioningEnabled() const override {return versioned_;}
+  bool applyMask(const builtin_interfaces::msg::Time & revision) override;
+  bool maskApplied(const builtin_interfaces::msg::Time & revision) override;
 
   /**
    * @brief Initialize the filter and subscribe to the info topic
@@ -114,6 +121,9 @@ private:
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr mask_sub_;
 
   std::unique_ptr<Costmap2D> mask_costmap_;
+  bool versioned_{false};  // 仅在配置阶段设置。
+  nav_msgs::msg::OccupancyGrid::SharedPtr pending_mask_;
+  builtin_interfaces::msg::Time mask_revision_, applied_revision_;
 
   std::string mask_frame_;  // Frame where mask located in
   std::string global_frame_;  // Frame of currnet layer (master_grid)

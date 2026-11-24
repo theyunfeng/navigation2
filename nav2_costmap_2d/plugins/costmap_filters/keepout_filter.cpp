@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <cmath>
 #include "tf2/convert.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -132,6 +133,26 @@ void KeepoutFilter::maskCallback(
     throw std::runtime_error{"Failed to lock node"};
   }
 
+  if (versioned_) {
+    const auto & info = msg->info;
+    const auto & revision = msg->header.stamp;
+    if (msg->header.frame_id != global_frame_ || revision.sec < 0 || revision.nanosec >= 1000000000U ||
+      revision == builtin_interfaces::msg::Time{} || info.width == 0 || info.height == 0 ||
+      static_cast<size_t>(info.width) * info.height != msg->data.size() ||
+      !std::isfinite(info.resolution) || info.resolution <= 0.0 ||
+      !std::isfinite(info.origin.position.x) || !std::isfinite(info.origin.position.y))
+    {
+      return;
+    }
+    if (rclcpp::Time(revision) > rclcpp::Time(mask_revision_) &&
+      (!pending_mask_ || rclcpp::Time(revision) > rclcpp::Time(pending_mask_->header.stamp)))
+    {
+      // updateMap 看到成对版本后才替换正在生效的掩码。
+      pending_mask_ = msg;
+    }
+    return;
+  }
+
   if (!mask_costmap_) {
     RCLCPP_INFO(
       logger_,
@@ -150,6 +171,28 @@ void KeepoutFilter::maskCallback(
 
   // 更新窗口在 updateBounds() 中按掩码实际世界范围计算（需要 TF），此处只置位
   has_updated_data_ = true;
+}
+
+bool KeepoutFilter::applyMask(const builtin_interfaces::msg::Time & revision)
+{
+  std::lock_guard<CostmapFilter::mutex_t> guard(*getMutex());
+  if (!enabled_ || !pending_mask_ || pending_mask_->header.stamp != revision) {
+    return false;
+  }
+  mask_costmap_ = std::make_unique<Costmap2D>(*pending_mask_);
+  mask_frame_ = pending_mask_->header.frame_id;
+  mask_revision_ = revision;
+  applied_revision_ = builtin_interfaces::msg::Time{};
+  has_updated_data_ = true;
+  pending_mask_.reset();
+  return true;
+}
+
+bool KeepoutFilter::maskApplied(const builtin_interfaces::msg::Time & revision)
+{
+  std::lock_guard<CostmapFilter::mutex_t> guard(*getMutex());
+  return enabled_ && !has_updated_data_ && applied_revision_ == revision &&
+    (!pending_mask_ || rclcpp::Time(pending_mask_->header.stamp) <= rclcpp::Time(revision));
 }
 
 void KeepoutFilter::updateBounds(
@@ -249,6 +292,13 @@ void KeepoutFilter::process(
     return;
   }
 
+  if (versioned_ && (mask_revision_ == builtin_interfaces::msg::Time{} || has_updated_data_)) {
+    return;
+  }
+
+  // 清除掩码（单个未知格）可在图外，此时重置旧掩码窗口便已生效。
+  const bool clear_mask = versioned_ && mask_costmap_->getSizeInCellsX() == 1 &&
+    mask_costmap_->getSizeInCellsY() == 1 && mask_costmap_->getCost(0, 0) == NO_INFORMATION;
   tf2::Transform tf2_transform;
   tf2_transform.setIdentity();  // initialize by identical transform
   int mg_min_x, mg_min_y;  // masger_grid indexes of bottom-left window corner
@@ -308,6 +358,7 @@ void KeepoutFilter::process(
     // Calculation of (1) corner bounds
     if (mg_min_x >= max_i || mg_min_y >= max_j) {
       // There is no overlapping. Do nothing.
+      if (clear_mask) {applied_revision_ = mask_revision_;}
       return;
     }
     mg_min_x = std::max(min_i, mg_min_x);
@@ -323,6 +374,7 @@ void KeepoutFilter::process(
     // Calculation of (2) corner bounds
     if (mg_max_x <= min_i || mg_max_y <= min_j) {
       // There is no overlapping. Do nothing.
+      if (clear_mask) {applied_revision_ = mask_revision_;}
       return;
     }
     mg_max_x = std::min(max_i, mg_max_x);
@@ -376,6 +428,9 @@ void KeepoutFilter::process(
       }
     }
   }
+  if (versioned_) {
+    applied_revision_ = mask_revision_;
+  }
 }
 
 void KeepoutFilter::resetFilter()
@@ -384,6 +439,11 @@ void KeepoutFilter::resetFilter()
 
   filter_info_sub_.reset();
   mask_sub_.reset();
+  if (versioned_) {
+    pending_mask_.reset();
+    mask_revision_ = builtin_interfaces::msg::Time{};
+    applied_revision_ = builtin_interfaces::msg::Time{};
+  }
 }
 
 bool KeepoutFilter::isActive()

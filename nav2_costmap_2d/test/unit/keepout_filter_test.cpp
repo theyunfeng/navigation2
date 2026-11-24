@@ -108,12 +108,13 @@ protected:
   void rePublishInfo(double base, double multiplier);
   void rePublishMask();
   void waitSome(const std::chrono::nanoseconds & duration);
-  void createKeepoutFilter(const std::string & global_frame);
+  void createKeepoutFilter(const std::string & global_frame, bool versioned = false);
   void createTFBroadcaster(const std::string & mask_frame, const std::string & global_frame);
   void verifyMasterGrid(unsigned char free_value, unsigned char keepout_value);
   void testStandardScenario(unsigned char free_value, unsigned char keepout_value);
   void testFramesScenario(unsigned char free_value, unsigned char keepout_value);
   void testFarMaskScenario();
+  void testVersionedMaskScenario();
   void reset();
 
   std::shared_ptr<nav2_costmap_2d::KeepoutFilter> keepout_filter_;
@@ -238,7 +239,7 @@ void TestNode::waitSome(const std::chrono::nanoseconds & duration)
   }
 }
 
-void TestNode::createKeepoutFilter(const std::string & global_frame)
+void TestNode::createKeepoutFilter(const std::string & global_frame, bool versioned)
 {
   node_ = std::make_shared<nav2_util::LifecycleNode>("test_node");
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
@@ -260,7 +261,15 @@ void TestNode::createKeepoutFilter(const std::string & global_frame)
   keepout_filter_->initialize(
     layers_.get(), std::string(FILTER_NAME),
     tf_buffer_.get(), node_, nullptr);
+  if (versioned) {
+    keepout_filter_->enableVersioning();
+  }
   keepout_filter_->initializeFilter(INFO_TOPIC);
+  if (versioned) {
+    // 等候异步 DDS 配对，尚无 footprint revision 时不得应用掩码。
+    waitSome(300ms);
+    return;
+  }
 
   // Wait until mask will be received by KeepoutFilter
   while (!keepout_filter_->isActive()) {
@@ -553,6 +562,76 @@ TEST_F(TestNode, testFarMaskUpdateBounds)
   // Clean-up
   keepout_filter_->resetFilter();
   reset();
+}
+
+void TestNode::testVersionedMaskScenario()
+{
+  using nav2_costmap_2d::FREE_SPACE;
+  using nav2_costmap_2d::LETHAL_OBSTACLE;
+  const auto first = builtin_interfaces::msg::Time(rclcpp::Time(10, 0));
+  const auto second = builtin_interfaces::msg::Time(rclcpp::Time(11, 0));
+  const auto third = builtin_interfaces::msg::Time(rclcpp::Time(12, 0));
+  createMaps(FREE_SPACE, nav2_util::OCC_GRID_OCCUPIED, "map");
+  mask_->header.stamp = first;
+  publishMaps();
+  createKeepoutFilter("map", true);
+
+  layers_->resizeMap(10, 10, 1.0, 0.0, 0.0);
+  layers_->addFilter(keepout_filter_);
+  auto * grid = layers_->getCostmap();
+  layers_->updateMap(0.5, 0.5, 0.0);
+  EXPECT_FALSE(keepout_filter_->applyMask(second));
+  EXPECT_FALSE(keepout_filter_->maskApplied(first));
+  EXPECT_EQ(grid->getCost(3, 3), FREE_SPACE);
+
+  ASSERT_TRUE(keepout_filter_->applyMask(first));
+  EXPECT_FALSE(keepout_filter_->maskApplied(first));
+  layers_->updateMap(0.5, 0.5, 0.0);
+  EXPECT_TRUE(keepout_filter_->maskApplied(first));
+  EXPECT_EQ(grid->getCost(3, 3), LETHAL_OBSTACLE);
+
+  mask_->header.stamp = second;
+  mask_->info.width = mask_->info.height = 1;
+  mask_->info.origin.position.x = 20.0;
+  mask_->data = {nav2_util::OCC_GRID_UNKNOWN};
+  rePublishMask();
+  // 仅收到新掩码时，原禁行格还在，但不能确认旧版本为当前请求。
+  layers_->updateMap(0.5, 0.5, 0.0);
+  EXPECT_FALSE(keepout_filter_->maskApplied(first));
+  EXPECT_EQ(grid->getCost(3, 3), LETHAL_OBSTACLE);
+  ASSERT_TRUE(keepout_filter_->applyMask(second));
+  EXPECT_FALSE(keepout_filter_->maskApplied(second));
+  layers_->updateMap(0.5, 0.5, 0.0);
+  EXPECT_TRUE(keepout_filter_->maskApplied(second));
+  EXPECT_EQ(grid->getCost(3, 3), FREE_SPACE);
+
+  mask_->header.stamp = first;
+  rePublishMask();
+  EXPECT_FALSE(keepout_filter_->applyMask(first));
+  mask_->header.stamp = third;
+  mask_->header.frame_id = "odom";
+  rePublishMask();
+  EXPECT_FALSE(keepout_filter_->applyMask(third));
+  EXPECT_TRUE(keepout_filter_->maskApplied(second));
+
+  mask_->header.stamp = second;
+  mask_->header.frame_id = "map";
+  rePublishMask();
+  EXPECT_FALSE(keepout_filter_->applyMask(second));
+  keepout_filter_->reset();
+  EXPECT_FALSE(keepout_filter_->maskApplied(second));
+  waitSome(300ms);
+  ASSERT_TRUE(keepout_filter_->applyMask(second));
+  EXPECT_FALSE(keepout_filter_->maskApplied(second));
+  layers_->updateMap(0.5, 0.5, 0.0);
+  EXPECT_TRUE(keepout_filter_->maskApplied(second));
+  keepout_filter_->resetFilter();
+  reset();
+}
+
+TEST_F(TestNode, testVersionedKeepoutOnlyAppliesMatchingRevision)
+{
+  testVersionedMaskScenario();
 }
 
 int main(int argc, char ** argv)

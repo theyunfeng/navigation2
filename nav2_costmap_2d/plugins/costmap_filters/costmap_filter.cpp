@@ -45,6 +45,8 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "geometry_msgs/msg/point_stamped.hpp"
 
+#include "nav2_costmap_2d/versioned_keepout.hpp"
+
 namespace nav2_costmap_2d
 {
 
@@ -138,6 +140,13 @@ void CostmapFilter::enableCallback(
   const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
   std::shared_ptr<std_srvs::srv::SetBool::Response> response)
 {
+  const auto * versioned = dynamic_cast<VersionedKeepout *>(this);
+  if (versioned && versioned->versioningEnabled()) {
+    // 确认模式禁止绕过已生效的搜索约束；普通 Keepout 仍支持切换。
+    response->success = request->data && enabled_;
+    response->message = "Versioned keepout enable state is fixed at configuration";
+    return;
+  }
   enabled_ = request->data;
   response->success = true;
   if (enabled_) {
