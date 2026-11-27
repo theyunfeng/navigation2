@@ -40,6 +40,7 @@
 
 #include <memory>
 #include <chrono>
+#include <cinttypes>
 #include <string>
 #include <vector>
 #include <utility>
@@ -260,12 +261,20 @@ Costmap2DROS::on_configure(const rclcpp_lifecycle::State & /*state*/)
         {
           return;
         }
-        std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
-        if (!pending_footprint_ ||
-          rclcpp::Time(revision) > rclcpp::Time(pending_footprint_->header.stamp))
+        const int64_t revision_ns = rclcpp::Time(revision).nanoseconds();
+        int64_t accepted_ns;
         {
+          std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+          if (pending_footprint_ &&
+            revision_ns <= rclcpp::Time(pending_footprint_->header.stamp).nanoseconds())
+          {
+            return;
+          }
           pending_footprint_ = std::move(msg);
+          accepted_ns = constraintSteadyNs();
         }
+        RCLCPP_INFO(get_logger(), "Constraint input: revision=%" PRId64
+          " kind=footprint accepted_ns=%" PRId64, revision_ns, accepted_ns);
       }, options);
     constraints_applied_pub_ = create_publisher<std_msgs::msg::Header>(
       "agv_bypass_constraints_applied", qos);
@@ -592,9 +601,11 @@ Costmap2DROS::updateMap()
       const double yaw = tf2::getYaw(pose.pose.orientation);
       if (versioned_keepout_) {
         builtin_interfaces::msg::Time confirmed_revision;
+        int64_t lock_ns, updated_ns;
         {
           // 与 Smac 规划器共用网格锁，外廓、掩码及膨胀在一次地图更新完成后一起可见。
           std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+          lock_ns = constraintSteadyNs();
           if (pending_footprint_ && versioned_keepout_->applyMask(pending_footprint_->header.stamp))
           {
             std::vector<geometry_msgs::msg::Point> points;
@@ -610,6 +621,7 @@ Costmap2DROS::updateMap()
             constraints_revision_ = pending_footprint_->header.stamp;
           }
           layered_costmap_->updateMap(x, y, yaw);
+          updated_ns = constraintSteadyNs();
           constraints_ready_ = constraints_revision_ != builtin_interfaces::msg::Time{} &&
             pending_footprint_ && pending_footprint_->header.stamp == constraints_revision_ &&
             versioned_keepout_->maskApplied(constraints_revision_) && layered_costmap_->isCurrent();
@@ -617,7 +629,13 @@ Costmap2DROS::updateMap()
             confirmed_revision = constraints_revision_;
           }
         }
-        publishConstraintsApplied(confirmed_revision);
+        if (publishConstraintsApplied(confirmed_revision) &&
+          confirmed_revision != builtin_interfaces::msg::Time{})
+        {
+          RCLCPP_INFO(get_logger(), "Constraint update: revision=%" PRId64
+            " lock_ns=%" PRId64 " updated_ns=%" PRId64,
+            rclcpp::Time(confirmed_revision).nanoseconds(), lock_ns, updated_ns);
+        }
       } else {
         layered_costmap_->updateMap(x, y, yaw);
       }
@@ -653,7 +671,7 @@ Costmap2DROS::isCurrent()
     versioned_keepout_->maskApplied(constraints_revision_) && layered_costmap_->isCurrent();
 }
 
-void
+bool
 Costmap2DROS::publishConstraintsApplied(const builtin_interfaces::msg::Time & revision)
 {
   if (constraints_applied_pub_->is_activated() && published_revision_ != revision) {
@@ -662,7 +680,9 @@ Costmap2DROS::publishConstraintsApplied(const builtin_interfaces::msg::Time & re
     ack.stamp = revision;
     constraints_applied_pub_->publish(ack);
     published_revision_ = revision;
+    return true;
   }
+  return false;
 }
 
 void

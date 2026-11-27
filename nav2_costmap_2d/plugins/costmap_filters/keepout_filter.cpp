@@ -39,6 +39,7 @@
 #include <memory>
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <limits>
 #include <cmath>
 #include "tf2/convert.h"
@@ -126,7 +127,7 @@ void KeepoutFilter::filterInfoCallback(
 void KeepoutFilter::maskCallback(
   const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
 {
-  std::lock_guard<CostmapFilter::mutex_t> guard(*getMutex());
+  std::unique_lock<CostmapFilter::mutex_t> guard(*getMutex());
 
   rclcpp_lifecycle::LifecycleNode::SharedPtr node = node_.lock();
   if (!node) {
@@ -149,6 +150,10 @@ void KeepoutFilter::maskCallback(
     {
       // updateMap 看到成对版本后才替换正在生效的掩码。
       pending_mask_ = msg;
+      const auto accepted_ns = constraintSteadyNs();
+      guard.unlock();
+      RCLCPP_INFO(logger_, "Constraint input: revision=%" PRId64
+        " kind=mask accepted_ns=%" PRId64, rclcpp::Time(revision).nanoseconds(), accepted_ns);
     }
     return;
   }

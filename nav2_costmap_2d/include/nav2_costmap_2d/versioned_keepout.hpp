@@ -3,10 +3,20 @@
 #ifndef NAV2_COSTMAP_2D__VERSIONED_KEEPOUT_HPP_
 #define NAV2_COSTMAP_2D__VERSIONED_KEEPOUT_HPP_
 
+#include <chrono>
+#include <cstdint>
+
 #include "builtin_interfaces/msg/time.hpp"
 
 namespace nav2_costmap_2d
 {
+
+// 同机跨进程比较耗时用单调钟；消息 stamp 标识约束版本，可能来自仿真时钟。
+inline int64_t constraintSteadyNs()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // AGV fork：可选的掩码/外廓同步能力；不修改 Humble Layer 的虚表。
 class VersionedKeepout

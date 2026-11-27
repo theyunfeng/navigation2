@@ -420,7 +420,7 @@ protected:
   geometry_msgs::msg::PolygonStamped::ConstSharedPtr pending_footprint_;
   builtin_interfaces::msg::Time constraints_revision_, published_revision_;
   bool constraints_ready_{false};
-  void publishConstraintsApplied(const builtin_interfaces::msg::Time & revision);
+  bool publishConstraintsApplied(const builtin_interfaces::msg::Time & revision);
   void applyRobotFootprint(const std::vector<geometry_msgs::msg::Point> & points);
 };
 
