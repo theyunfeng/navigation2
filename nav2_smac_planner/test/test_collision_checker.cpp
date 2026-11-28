@@ -16,8 +16,10 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <limits>
 
 #include "gtest/gtest.h"
+#include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_smac_planner/collision_checker.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 
@@ -30,6 +32,41 @@ public:
   ~RclCppFixture() {rclcpp::shutdown();}
 };
 RclCppFixture g_rclcppfixture;
+
+TEST(collision_footprint, fractional_primitive_checks_both_sides_at_the_published_pose)
+{
+  Costmap2D map(16, 12, 1.0, -3.125, 2.375, 0);
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("fractional_pose");
+  nav2_smac_planner::GridCollisionChecker checker(&map, 72, node);
+  Footprint body(4);
+  body[0].x = body[1].x = -0.8;
+  body[2].x = body[3].x = 0.8;
+  body[0].y = body[3].y = -0.2;
+  body[1].y = body[2].y = 0.2;
+  checker.setFootprint(body, false, 0.0);
+
+  // 向右平移 0.75 格后，左车边离开第 4 格，右车边进入第 7 格。
+  map.setCost(4, 5, LETHAL_OBSTACLE);
+  EXPECT_TRUE(checker.inCollision(5.0f, 5.0f, 0.0f, false));
+  EXPECT_FALSE(checker.inCollision(5.75f, 5.0f, 0.0f, false));
+  map.setCost(4, 5, FREE_SPACE);
+  map.setCost(7, 5, LETHAL_OBSTACLE);
+  EXPECT_FALSE(checker.inCollision(5.0f, 5.0f, 0.0f, false));
+  EXPECT_TRUE(checker.inCollision(5.75f, 5.0f, 0.0f, false));
+
+  map.setCost(7, 5, FREE_SPACE);
+  map.setCost(6, 5, NO_INFORMATION);
+  EXPECT_TRUE(checker.inCollision(5.75f, 5.0f, 0.0f, false));
+  EXPECT_FALSE(checker.inCollision(5.75f, 5.0f, 0.0f, true));
+  EXPECT_TRUE(checker.inCollision(15.75f, 5.0f, 0.0f, true));
+  EXPECT_TRUE(checker.inCollision(std::numeric_limits<float>::quiet_NaN(), 5.0f, 0.0f, true));
+
+  // 圆形配置仅读取膨胀后的搜索格，保留 Humble 原有的搜索结果。
+  checker.setFootprint({}, true, 0.0);
+  EXPECT_FALSE(checker.inCollision(5.75f, 5.0f, 0.0f, false));
+  EXPECT_TRUE(checker.inCollision(6.0f, 5.0f, 0.0f, false));
+  EXPECT_FALSE(checker.inCollision(6.0f, 5.0f, 0.0f, true));
+}
 
 TEST(collision_footprint, test_basic)
 {

@@ -13,6 +13,7 @@
 // limitations under the License. Reserved.
 
 #include "nav2_smac_planner/collision_checker.hpp"
+#include "nav2_smac_planner/utils.hpp"
 
 namespace nav2_smac_planner
 {
@@ -100,16 +101,16 @@ bool GridCollisionChecker::inCollision(
     return true;
   }
 
-  // Assumes setFootprint already set
-  double wx, wy;
-  costmap_->mapToWorld(static_cast<double>(x), static_cast<double>(y), wx, wy);
-
   if (!footprint_is_radius_) {
+    // 多边形外廓与发布的基元使用相同的连续坐标，只有中心格代价查询需要离散化。
+    const auto position = getWorldCoords(x, y, costmap_).position;
+    unsigned int mx, my;
+    if (!costmap_->worldToMap(position.x, position.y, mx, my)) {
+      return true;
+    }
+    footprint_cost_ = costmap_->getCost(mx, my);
     // if footprint, then we check for the footprint's points, but first see
     // if the robot is even potentially in an inscribed collision
-    footprint_cost_ = costmap_->getCost(
-      static_cast<unsigned int>(x), static_cast<unsigned int>(y));
-
     if (footprint_cost_ < possible_inscribed_cost_) {
       if (possible_inscribed_cost_ > 0) {
         return false;
@@ -142,8 +143,8 @@ bool GridCollisionChecker::inCollision(
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
     for (unsigned int i = 0; i < oriented_footprint.size(); ++i) {
-      new_pt.x = wx + oriented_footprint[i].x;
-      new_pt.y = wy + oriented_footprint[i].y;
+      new_pt.x = position.x + oriented_footprint[i].x;
+      new_pt.y = position.y + oriented_footprint[i].y;
       current_footprint.push_back(new_pt);
     }
 
@@ -156,10 +157,8 @@ bool GridCollisionChecker::inCollision(
     // if occupied or unknown and not to traverse unknown space
     return footprint_cost_ >= OCCUPIED;
   } else {
-    // if radius, then we can check the center of the cost assuming inflation is used
-    footprint_cost_ = costmap_->getCost(
-      static_cast<unsigned int>(x), static_cast<unsigned int>(y));
-
+    // Radius mode uses the inflated cost of the search cell.
+    footprint_cost_ = costmap_->getCost(static_cast<unsigned int>(x), static_cast<unsigned int>(y));
     if (footprint_cost_ == UNKNOWN && traverse_unknown) {
       return false;
     }
@@ -190,7 +189,7 @@ float GridCollisionChecker::getCost()
 
 bool GridCollisionChecker::outsideRange(const unsigned int & max, const float & value)
 {
-  return value < 0.0f || value > max;
+  return !(value >= 0.0f && value < max);
 }
 
 }  // namespace nav2_smac_planner

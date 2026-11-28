@@ -24,6 +24,8 @@
 #include "tf2/utils.h"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav2_costmap_2d/inflation_layer.hpp"
+#include "nav2_smac_planner/types.hpp"
+#include "nlohmann/json.hpp"
 
 namespace nav2_smac_planner
 {
@@ -40,9 +42,9 @@ inline geometry_msgs::msg::Pose getWorldCoords(
 {
   geometry_msgs::msg::Pose msg;
   msg.position.x =
-    static_cast<float>(costmap->getOriginX()) + (mx + 0.5) * costmap->getResolution();
+    costmap->getOriginX() + (mx + 0.5) * costmap->getResolution();
   msg.position.y =
-    static_cast<float>(costmap->getOriginY()) + (my + 0.5) * costmap->getResolution();
+    costmap->getOriginY() + (my + 0.5) * costmap->getResolution();
   return msg;
 }
 
