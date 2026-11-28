@@ -28,8 +28,11 @@
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav2_costmap_2d/costmap_2d.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/polygon_stamped.hpp"
+#include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "nav2_util/node_utils.hpp"
+#include "std_msgs/msg/header.hpp"
 #include "tf2/utils.h"
 
 namespace nav2_smac_planner
@@ -86,6 +89,12 @@ public:
     const geometry_msgs::msg::PoseStamped & goal) override;
 
 protected:
+  nav_msgs::msg::Path planOnCostmap(
+    const geometry_msgs::msg::PoseStamped & start, const geometry_msgs::msg::PoseStamped & goal,
+    nav2_costmap_2d::Costmap2D * costmap, const geometry_msgs::msg::Pose * map_from_grid = nullptr);
+  void acknowledgeWindow(); ///< 调用方持 _window_mutex。
+  double planningResolution() const;
+
   /**
    * @brief Callback executed when a paramter change is detected
    * @param parameters list of changed parameters
@@ -113,6 +122,15 @@ protected:
   double _lookup_table_size;
   std::mutex _mutex;
   rclcpp_lifecycle::LifecycleNode::WeakPtr _node;
+
+  std::string _window_topic;
+  std::mutex _window_mutex;  ///< 只覆盖同版配对，不在搜索期间持有。
+  nav2_msgs::msg::Costmap::ConstSharedPtr _window;
+  geometry_msgs::msg::PolygonStamped::ConstSharedPtr _window_body;
+  rclcpp::Subscription<nav2_msgs::msg::Costmap>::SharedPtr _window_sub;
+  rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr _window_body_sub;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Header>::SharedPtr _window_ack;
+  nav2_costmap_2d::Costmap2D _window_costmap;
 
   // Dynamic parameters handler
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr _dyn_params_handler;

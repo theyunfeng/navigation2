@@ -470,9 +470,14 @@ PlannerServer::computePlan()
       return;
     }
 
-    waitForCostmap();
-
     getPreemptedGoalIfRequested(action_server_pose_, goal);
+    // AGV 的窗口规划由请求时间戳绑定本地快照，无需等待另一张全局图更新。
+    std::string window_topic;
+    if (!goal->use_start || !get_parameter(goal->planner_id + ".agv_window_topic", window_topic) ||
+      window_topic.empty())
+    {
+      waitForCostmap();
+    }
 
     // Use start pose if provided otherwise use current robot pose
     geometry_msgs::msg::PoseStamped start;

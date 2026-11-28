@@ -605,6 +605,7 @@ Costmap2DROS::updateMap()
         {
           // 与 Smac 规划器共用网格锁，外廓、掩码及膨胀在一次地图更新完成后一起可见。
           std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+          ++grid_revision_;
           lock_ns = constraintSteadyNs();
           if (pending_footprint_ && versioned_keepout_->applyMask(pending_footprint_->header.stamp))
           {
@@ -637,6 +638,9 @@ Costmap2DROS::updateMap()
             rclcpp::Time(confirmed_revision).nanoseconds(), lock_ns, updated_ns);
         }
       } else {
+        // 先作废旧的扫掠证据，再滚动原点和改格。持同一把锁的快照不会读到更新一半的栅格。
+        std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+        ++grid_revision_;
         layered_costmap_->updateMap(x, y, yaw);
       }
 
@@ -767,9 +771,9 @@ void
 Costmap2DROS::resetLayers()
 {
   Costmap2D * top = layered_costmap_->getCostmap();
-  std::unique_lock<Costmap2D::mutex_t> constraints_lock;
+  std::lock_guard<Costmap2D::mutex_t> lock(*top->getMutex());
+  ++grid_revision_;
   if (versioned_keepout_) {
-    constraints_lock = std::unique_lock<Costmap2D::mutex_t>(*top->getMutex());
     constraints_ready_ = false;
   }
   top->resetMap(0, 0, top->getSizeInCellsX(), top->getSizeInCellsY());
@@ -921,9 +925,13 @@ Costmap2DROS::dynamicParametersCallback(std::vector<rclcpp::Parameter> parameter
   }
 
   if (resize_map && !layered_costmap_->isSizeLocked()) {
-    layered_costmap_->resizeMap(
-      (unsigned int)(map_width_meters_ / resolution_),
-      (unsigned int)(map_height_meters_ / resolution_), resolution_, origin_x_, origin_y_);
+    {
+      std::lock_guard<Costmap2D::mutex_t> lock(*getCostmap()->getMutex());
+      ++grid_revision_;
+      layered_costmap_->resizeMap(
+        (unsigned int)(map_width_meters_ / resolution_),
+        (unsigned int)(map_height_meters_ / resolution_), resolution_, origin_x_, origin_y_);
+    }
     updateMap();
   }
 

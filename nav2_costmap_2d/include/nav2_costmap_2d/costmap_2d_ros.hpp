@@ -39,6 +39,7 @@
 #define NAV2_COSTMAP_2D__COSTMAP_2D_ROS_HPP_
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -224,6 +225,9 @@ public:
   {
     return layered_costmap_->getCostmap();
   }
+
+  // 在主栅格锁内推进。任务线程持同一锁复制栅格，控制线程只读取此版本。
+  const std::atomic<uint64_t> & getGridRevision() const {return grid_revision_;}
 
   /**
    * @brief  Returns the global frame of the costmap
@@ -422,6 +426,7 @@ protected:
   bool constraints_ready_{false};
   bool publishConstraintsApplied(const builtin_interfaces::msg::Time & revision);
   void applyRobotFootprint(const std::vector<geometry_msgs::msg::Point> & points);
+  std::atomic<uint64_t> grid_revision_{0};
 };
 
 }  // namespace nav2_costmap_2d

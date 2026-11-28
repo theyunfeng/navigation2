@@ -9,6 +9,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(nav2_util REQUIRED)
 find_package(nav2_core REQUIRED)
@@ -64,6 +65,7 @@ set(dependencies
   geometry_msgs
   builtin_interfaces
   tf2_ros
+  tf2_geometry_msgs
   nav2_costmap_2d
   nav2_core
   pluginlib

@@ -16,10 +16,12 @@
 #include <memory>
 #include <vector>
 #include <algorithm>
+#include <cinttypes>
 #include <limits>
 
 #include "Eigen/Core"
 #include "nav2_smac_planner/smac_planner_lattice.hpp"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 // #define BENCHMARK_TESTING
 
@@ -58,6 +60,12 @@ void SmacPlannerLattice::configure(
   _name = name;
   _global_frame = costmap_ros->getGlobalFrameID();
   _raw_plan_publisher = node->create_publisher<nav_msgs::msg::Path>("unsmoothed_plan", 1);
+  nav2_util::declare_parameter_if_not_declared(node, name + ".agv_window_topic", rclcpp::ParameterValue(""));
+  node->get_parameter(name + ".agv_window_topic", _window_topic);
+  if (!_window_topic.empty()) {
+    _window_ack = node->create_publisher<std_msgs::msg::Header>(
+      _window_topic + "/applied", rclcpp::QoS(1).reliable().transient_local());
+  }
 
   RCLCPP_INFO(_logger, "Configuring %s of type SmacPlannerLattice", name.c_str());
 
@@ -114,8 +122,6 @@ void SmacPlannerLattice::configure(
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".analytic_expansion_max_length", rclcpp::ParameterValue(3.0));
   node->get_parameter(name + ".analytic_expansion_max_length", analytic_expansion_max_length_m);
-  _search_info.analytic_expansion_max_length =
-    analytic_expansion_max_length_m / _costmap->getResolution();
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".max_planning_time", rclcpp::ParameterValue(5.0));
@@ -128,8 +134,12 @@ void SmacPlannerLattice::configure(
   node->get_parameter(name + ".allow_reverse_expansion", _search_info.allow_reverse_expansion);
 
   _metadata = LatticeMotionTable::getLatticeMetadata(_search_info.lattice_filepath);
-  _search_info.minimum_turning_radius =
-    _metadata.min_turning_radius / (_costmap->getResolution());
+  _search_info.analytic_expansion_max_length = analytic_expansion_max_length_m / planningResolution();
+  _search_info.minimum_turning_radius = _metadata.min_turning_radius / planningResolution();
+  if (!_window_topic.empty()) {
+    _allow_unknown = false;
+    _search_info.cache_obstacle_heuristic = false;
+  }
   _motion_model = MotionModel::STATE_LATTICE;
 
   if (_max_on_approach_iterations <= 0) {
@@ -148,7 +158,7 @@ void SmacPlannerLattice::configure(
 
   float lookup_table_dim =
     static_cast<float>(_lookup_table_size) /
-    static_cast<float>(_costmap->getResolution());
+    static_cast<float>(planningResolution());
 
   // Make sure its a whole number
   lookup_table_dim = static_cast<float>(static_cast<int>(lookup_table_dim));
@@ -209,6 +219,47 @@ void SmacPlannerLattice::activate()
     _name.c_str());
   _raw_plan_publisher->on_activate();
   auto node = _node.lock();
+  if (_window_ack) {
+    _window_ack->on_activate();
+    const auto qos = rclcpp::QoS(1).reliable().transient_local();
+    _window_sub = node->create_subscription<nav2_msgs::msg::Costmap>(
+      _window_topic, qos, [this](nav2_msgs::msg::Costmap::ConstSharedPtr msg) {
+        const auto & meta = msg->metadata;
+        const auto & origin = meta.origin;
+        const auto & q = origin.orientation;
+        const auto cells = static_cast<uint64_t>(meta.size_x) * meta.size_y;
+        if (msg->header.frame_id != _global_frame || msg->header.stamp.sec <= 0 ||
+          msg->header.stamp.nanosec >= 1000000000U || !cells || cells > 4000000 ||
+          cells != msg->data.size() || !std::isfinite(meta.resolution) || meta.resolution <= 0.f ||
+          meta.update_time.sec < 0 || meta.update_time.nanosec >= 1000000000U ||
+          meta.update_time == builtin_interfaces::msg::Time{} || origin.position.z != 0.0 ||
+          !std::isfinite(origin.position.x) || !std::isfinite(origin.position.y) ||
+          q.x != 0.0 || q.y != 0.0 || !std::isfinite(q.z) || !std::isfinite(q.w) ||
+          std::abs(q.z * q.z + q.w * q.w - 1.0) > 1e-6)
+        {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(_window_mutex);
+        if (_window && rclcpp::Time(msg->header.stamp) <= rclcpp::Time(_window->header.stamp)) {return;}
+        _window = std::move(msg);
+        acknowledgeWindow();
+      });
+    _window_body_sub = node->create_subscription<geometry_msgs::msg::PolygonStamped>(
+      "/global_costmap/agv_bypass_footprint", qos, [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
+        if (msg->header.frame_id != _costmap_ros->getBaseFrameID() || msg->header.stamp.sec <= 0 ||
+          msg->header.stamp.nanosec >= 1000000000U || msg->polygon.points.size() != 4 ||
+          !std::all_of(msg->polygon.points.begin(), msg->polygon.points.end(), [](const auto & p) {
+            return std::isfinite(p.x) && std::isfinite(p.y) && p.x != 0 && p.y != 0;
+          }))
+        {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(_window_mutex);
+        if (_window_body && rclcpp::Time(msg->header.stamp) <= rclcpp::Time(_window_body->header.stamp)) {return;}
+        _window_body = std::move(msg);
+        acknowledgeWindow();
+      });
+  }
   // Add callback for dynamic parameters
   _dyn_params_handler = node->add_on_set_parameters_callback(
     std::bind(&SmacPlannerLattice::dynamicParametersCallback, this, std::placeholders::_1));
@@ -221,6 +272,14 @@ void SmacPlannerLattice::deactivate()
     _name.c_str());
   _raw_plan_publisher->on_deactivate();
   _dyn_params_handler.reset();
+  if (_window_ack) {
+    _window_sub.reset();
+    _window_body_sub.reset();
+    std::lock_guard<std::mutex> lock(_window_mutex);
+    _window_ack->on_deactivate();
+    _window.reset();
+    _window_body.reset();
+  }
 }
 
 void SmacPlannerLattice::cleanup()
@@ -231,6 +290,25 @@ void SmacPlannerLattice::cleanup()
   _a_star.reset();
   _smoother.reset();
   _raw_plan_publisher.reset();
+  _window_ack.reset();
+}
+
+double SmacPlannerLattice::planningResolution() const
+{
+  return _window_topic.empty() ? _costmap->getResolution() : _metadata.grid_resolution;
+}
+
+void SmacPlannerLattice::acknowledgeWindow()
+{
+  if (_window && _window_body && _window->header.stamp == _window_body->header.stamp &&
+    _window_ack && _window_ack->is_activated())
+  {
+    const auto accepted_ns = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    RCLCPP_INFO(_logger, "Planning window ready: revision=%" PRId64 " accepted_ns=%" PRId64 " grid_ns=%" PRId64,
+      rclcpp::Time(_window->header.stamp).nanoseconds(), static_cast<int64_t>(accepted_ns),
+      rclcpp::Time(_window->metadata.update_time).nanoseconds());
+    _window_ack->publish(_window->header);
+  }
 }
 
 nav_msgs::msg::Path SmacPlannerLattice::createPlan(
@@ -238,29 +316,108 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
   const geometry_msgs::msg::PoseStamped & goal)
 {
   std::lock_guard<std::mutex> lock_reinit(_mutex);
-  steady_clock::time_point a = steady_clock::now();
+  if (!_window_topic.empty()) {
+    nav2_msgs::msg::Costmap::ConstSharedPtr window;
+    geometry_msgs::msg::PolygonStamped::ConstSharedPtr body;
+    {
+      std::lock_guard<std::mutex> lock(_window_mutex);
+      window = _window;
+      body = _window_body;
+    }
+    if (!window || !body || window->header.stamp != start.header.stamp ||
+      body->header.stamp != start.header.stamp ||
+      std::abs(window->metadata.resolution - planningResolution()) > 1e-6)
+    {
+      return nav_msgs::msg::Path{};
+    }
+    const auto & meta = window->metadata;
+    if (_window_costmap.getSizeInCellsX() != meta.size_x ||
+      _window_costmap.getSizeInCellsY() != meta.size_y ||
+      _window_costmap.getResolution() != planningResolution())
+    {
+      _window_costmap.resizeMap(meta.size_x, meta.size_y, planningResolution(), 0.0, 0.0);
+    }
+    std::copy(window->data.begin(), window->data.end(), _window_costmap.getCharMap());
+    nav2_costmap_2d::Footprint points;
+    points.reserve(body->polygon.points.size());
+    for (const auto & p : body->polygon.points) {
+      geometry_msgs::msg::Point point;
+      // 与车端编译工况一致：加宽后再给实体障碍扫掠留 0.05 m 余量。
+      point.x = p.x + std::copysign(0.05, p.x);
+      point.y = p.y + std::copysign(0.05, p.y);
+      points.push_back(point);
+    }
+    // 局部图的膨胀基于传感器图的外廓，不能据此跳过规划外廓的碰撞检查。
+    _collision_checker.setFootprint(points, false, 0.0);
+    return planOnCostmap(start, goal, &_window_costmap, &meta.origin);
+  }
 
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(_costmap->getMutex()));
-
-  // Set collision checker and costmap information
   _collision_checker.setFootprint(
     _costmap_ros->getRobotFootprint(),
     _costmap_ros->getUseRadius(),
     findCircumscribedCost(_costmap_ros));
+  return planOnCostmap(start, goal, _costmap);
+}
+
+nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
+  const geometry_msgs::msg::PoseStamped & start,
+  const geometry_msgs::msg::PoseStamped & goal,
+  nav2_costmap_2d::Costmap2D * costmap,
+  const geometry_msgs::msg::Pose * map_from_grid)
+{
+  const auto a = steady_clock::now();
+  _collision_checker.setCostmap(costmap);
   _a_star->setCollisionChecker(&_collision_checker);
+  auto grid_start = start.pose, grid_goal = goal.pose;
+  tf2::Transform output_transform;
+  if (map_from_grid) {
+    // T_map_grid 保持原有格角和朝向。Smac 在原生格中搜索，返回位姿再转回 map。
+    tf2::fromMsg(*map_from_grid, output_transform);
+    const auto inverse = output_transform.inverse();
+    tf2::Transform grid_pose;
+    tf2::fromMsg(start.pose, grid_pose);
+    tf2::toMsg(inverse * grid_pose, grid_start);
+    tf2::fromMsg(goal.pose, grid_pose);
+    tf2::toMsg(inverse * grid_pose, grid_goal);
+  }
+  const auto toMap = [&](nav_msgs::msg::Path & path) {
+    if (map_from_grid) {
+      for (auto & pose : path.poses) {
+        tf2::Transform grid_pose;
+        tf2::fromMsg(pose.pose, grid_pose);
+        tf2::toMsg(output_transform * grid_pose, pose.pose);
+      }
+    }
+  };
+  const auto publishRaw = [&](const nav_msgs::msg::Path & path) {
+    if (_raw_plan_publisher->get_subscription_count() == 0) {return;}
+    if (map_from_grid) {
+      auto raw = path;
+      toMap(raw);
+      _raw_plan_publisher->publish(raw);
+    } else {
+      _raw_plan_publisher->publish(path);
+    }
+  };
 
   // Set starting point, in A* bin search coordinates
   unsigned int mx_start, my_start, mx_goal, my_goal;
-  _costmap->worldToMap(start.pose.position.x, start.pose.position.y, mx_start, my_start);
+  if (!std::isfinite(grid_start.position.x) || !std::isfinite(grid_start.position.y) ||
+    !std::isfinite(grid_goal.position.x) || !std::isfinite(grid_goal.position.y) ||
+    !costmap->worldToMap(grid_start.position.x, grid_start.position.y, mx_start, my_start) ||
+    !costmap->worldToMap(grid_goal.position.x, grid_goal.position.y, mx_goal, my_goal))
+  {
+    return nav_msgs::msg::Path{};
+  }
   unsigned int start_bin =
-    NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(start.pose.orientation));
+    NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(grid_start.orientation));
   _a_star->setStart(
     mx_start, my_start, start_bin);
 
   // Set goal point, in A* bin search coordinates
-  _costmap->worldToMap(goal.pose.position.x, goal.pose.position.y, mx_goal, my_goal);
   unsigned int goal_bin =
-    NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(goal.pose.orientation));
+    NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(grid_goal.orientation));
   _a_star->setGoal(
     mx_goal, my_goal, goal_bin);
 
@@ -281,14 +438,13 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
     std::floor(my_start) == std::floor(my_goal) &&
     start_bin == goal_bin)
   {
-    pose.pose = start.pose;
-    pose.pose.orientation = goal.pose.orientation;
+    pose.pose = grid_start;
+    pose.pose.orientation = grid_goal.orientation;
     plan.poses.push_back(pose);
 
     // Publish raw path for debug
-    if (_raw_plan_publisher->get_subscription_count() > 0) {
-      _raw_plan_publisher->publish(plan);
-    }
+    publishRaw(plan);
+    toMap(plan);
 
     return plan;
   }
@@ -299,7 +455,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
   std::string error;
   try {
     if (!_a_star->createPath(
-        path, num_iterations, _tolerance / static_cast<float>(_costmap->getResolution())))
+        path, num_iterations, _tolerance / static_cast<float>(costmap->getResolution())))
     {
       if (num_iterations < _a_star->getMaxIterations()) {
         error = std::string("no valid path found");
@@ -324,7 +480,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
   plan.poses.reserve(path.size());
   geometry_msgs::msg::PoseStamped last_pose = pose;
   for (int i = path.size() - 1; i >= 0; --i) {
-    pose.pose = getWorldCoords(path[i].x, path[i].y, _costmap);
+    pose.pose = getWorldCoords(path[i].x, path[i].y, costmap);
     pose.pose.orientation = getWorldOrientation(path[i].theta);
     if (fabs(pose.pose.position.x - last_pose.pose.position.x) < 1e-4 &&
       fabs(pose.pose.position.y - last_pose.pose.position.y) < 1e-4 &&
@@ -341,9 +497,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
   }
 
   // Publish raw path for debug
-  if (_raw_plan_publisher->get_subscription_count() > 0) {
-    _raw_plan_publisher->publish(plan);
-  }
+  publishRaw(plan);
 
   // Find how much time we have left to do smoothing
   steady_clock::time_point b = steady_clock::now();
@@ -357,7 +511,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
 
   // Smooth plan
   if (_smoother && num_iterations > 1) {
-    _smoother->smooth(plan, _costmap, time_remaining);
+    _smoother->smooth(plan, costmap, time_remaining);
   }
 
 #ifdef BENCHMARK_TESTING
@@ -367,6 +521,7 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
     " milliseconds to smooth path." << std::endl;
 #endif
 
+  toMap(plan);
   return plan;
 }
 
@@ -378,6 +533,18 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
 
   bool reinit_a_star = false;
   bool reinit_smoother = false;
+
+  for (const auto & parameter : parameters) {
+    const auto & name = parameter.get_name();
+    if (name == _name + ".agv_window_topic" ||
+      (!_window_topic.empty() && (name == _name + ".allow_unknown" || name == _name + ".cache_obstacle_heuristic") &&
+      parameter.get_type() == ParameterType::PARAMETER_BOOL && parameter.as_bool()))
+    {
+      result.successful = false;
+      result.reason = "Planning window topic is fixed while active and window searches require fresh known-space costs";
+      return result;
+    }
+  }
 
   for (auto parameter : parameters) {
     const auto & type = parameter.get_type();
@@ -413,7 +580,7 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
       } else if (name == _name + ".analytic_expansion_max_length") {
         reinit_a_star = true;
         _search_info.analytic_expansion_max_length =
-          static_cast<float>(parameter.as_double()) / _costmap->getResolution();
+          static_cast<float>(parameter.as_double()) / planningResolution();
       }
     } else if (type == ParameterType::PARAMETER_BOOL) {
       if (name == _name + ".allow_unknown") {
@@ -461,7 +628,7 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
         _search_info.lattice_filepath = parameter.as_string();
         _metadata = LatticeMotionTable::getLatticeMetadata(_search_info.lattice_filepath);
         _search_info.minimum_turning_radius =
-          _metadata.min_turning_radius / (_costmap->getResolution());
+          _metadata.min_turning_radius / planningResolution();
       }
     }
   }
@@ -470,10 +637,10 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
   if (reinit_a_star || reinit_smoother) {
     // convert to grid coordinates
     _search_info.minimum_turning_radius =
-      _metadata.min_turning_radius / (_costmap->getResolution());
+      _metadata.min_turning_radius / planningResolution();
     float lookup_table_dim =
       static_cast<float>(_lookup_table_size) /
-      static_cast<float>(_costmap->getResolution());
+      static_cast<float>(planningResolution());
 
     // Make sure its a whole number
     lookup_table_dim = static_cast<float>(static_cast<int>(lookup_table_dim));
