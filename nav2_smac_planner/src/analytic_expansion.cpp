@@ -196,6 +196,21 @@ typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes AnalyticExpansion<Node
     }
   }
 
+  if (const auto * window = _collision_checker->windowCollision(); window && !failure) {
+    // 捷径也必须验证返回点列的段间扫掠，否则可以绕过格点搜索的全车判据。
+    GridPose previous{from[0], from[1], from[2]};
+    for (const auto & item : possible_nodes) {
+      const auto & p = item.proposed_coords;
+      const GridPose next{p.x, p.y, node->motion_table.getAngleFromBin(p.theta)};
+      if (window->blocked(previous, next)) {
+        failure = true;
+        break;
+      }
+      previous = next;
+    }
+    if (!failure) {failure = window->blocked(previous, {to[0], to[1], to[2]});}
+  }
+
   // Reset to initial poses to not impact future searches
   for (const auto & node_pose : possible_nodes) {
     const auto & n = node_pose.node;

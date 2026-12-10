@@ -34,9 +34,17 @@
 #include "nav2_smac_planner/node_basic.hpp"
 #include "nav2_smac_planner/types.hpp"
 #include "nav2_smac_planner/constants.hpp"
+#include <stdexcept>
 
 namespace nav2_smac_planner
 {
+
+/// 起点格及其离散朝向被占；只有这类失败才对同窗其它目标同样成立。
+class StartOccupied : public std::runtime_error
+{
+public:
+  StartOccupied() : std::runtime_error("Starting point in lethal space! Cannot create feasible plan.") {}
+};
 
 /**
  * @class nav2_smac_planner::AStarAlgorithm

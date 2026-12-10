@@ -27,6 +27,7 @@
 #include "nav2_smac_planner/a_star.hpp"
 #include "nav2_smac_planner/collision_checker.hpp"
 #include "nav2_smac_planner/smac_planner_lattice.hpp"
+#include "../src/window_collision.hpp"
 
 class RclCppFixture
 {
@@ -35,6 +36,68 @@ public:
   ~RclCppFixture() {rclcpp::shutdown();}
 };
 RclCppFixture g_rclcppfixture;
+
+TEST(SmacWindowCollision, RejectsCornerContactBetweenClearOrientations)
+{
+  constexpr double resolution_m = 0.05;
+  nav2_costmap_2d::Costmap2D map(60, 60, resolution_m, 0.0, 0.0, 0);
+  std::vector<uint8_t> costs(60 * 60, 0);
+  const agv_nav_core::avoidance::Footprint body{0.33, 0.33, 0.25};
+  costs[20 * 60 + 20] = nav2_smac_planner::OCCUPIED;
+  const nav2_smac_planner::WindowFootprintCollision check(map, costs, body);
+  const double padded_head_m = 0.38, padded_width_m = 0.30;
+  const double yaw = std::atan2(padded_width_m, padded_head_m);
+  const double centre_x_m = 1.0 - std::hypot(padded_head_m, padded_width_m) + 1e-5;
+  const nav2_smac_planner::GridPose a{centre_x_m / resolution_m - 0.5, 20.0, yaw - 0.0125};
+  const nav2_smac_planner::GridPose b{a.x_cells, a.y_cells, yaw + 0.0125};
+  ASSERT_FALSE(check.blocked(a));
+  ASSERT_FALSE(check.blocked(b));
+  EXPECT_TRUE(check.blocked(a, b));
+  EXPECT_TRUE(check.blocked(b, a));
+  auto away_start = a, away_end = b;
+  away_start.y_cells += 0.60 / resolution_m;
+  away_end.y_cells = away_start.y_cells;
+  EXPECT_FALSE(check.blocked(away_start, away_end));
+}
+
+TEST(SmacWindowCollision, RejectsUnknownAndKeepsInscribedCostOutOfBodyGeometry)
+{
+  nav2_costmap_2d::Costmap2D map(60, 60, 0.05, 0.0, 0.0, 0);
+  std::vector<uint8_t> costs(60 * 60, 0);
+  const agv_nav_core::avoidance::Footprint body{0.38, 0.28, 0.22};
+  const nav2_smac_planner::GridPose start{29., 30., 0.}, end{30., 30., 0.};
+  costs[30 * 60 + 37] = nav2_smac_planner::INSCRIBED;
+  const nav2_smac_planner::WindowFootprintCollision inscribed(map, costs, body);
+  EXPECT_FALSE(inscribed.blocked(start, end));
+  costs[30 * 60 + 37] = nav2_smac_planner::UNKNOWN;
+  const nav2_smac_planner::WindowFootprintCollision unknown(map, costs, body);
+  EXPECT_TRUE(unknown.blocked(start, end));
+  EXPECT_TRUE(unknown.blocked({0., 0., 0.}));
+}
+
+TEST(SmacWindowCollision, ChecksKnownFrontStopOnlyOnForwardMotion)
+{
+  using nav2_smac_planner::GridPose;
+  using nav2_smac_planner::WindowFootprintCollision;
+  nav2_costmap_2d::Costmap2D map(60, 60, 0.05, 0.0, 0.0, 0);
+  std::vector<uint8_t> costs(60 * 60, 0);
+  const agv_nav_core::avoidance::Footprint body{0.38, 0.28, 0.22};
+  const WindowFootprintCollision::FrontStop stop{0.50, 0.64};
+  const GridPose a{24., 30., 0.}, b{26., 30., 0.};
+  costs[30 * 60 + 40] = nav2_smac_planner::OCCUPIED;
+  const WindowFootprintCollision projected(map, costs, body, stop);
+  EXPECT_FALSE(projected.blocked(a));
+  EXPECT_TRUE(projected.blocked(a, b));
+  EXPECT_EQ(projected.frontStopRejections(), 1u);
+  EXPECT_FALSE(projected.blocked(b, a));
+  EXPECT_FALSE(projected.blocked(a, {a.x_cells, a.y_cells, 0.1}));
+  EXPECT_FALSE(projected.blocked(a, {a.x_cells, a.y_cells + 2.0, a.yaw_rad}));
+  const WindowFootprintCollision no_receipt(map, costs, body);
+  EXPECT_FALSE(no_receipt.blocked(a, b));
+  costs[30 * 60 + 40] = nav2_smac_planner::UNKNOWN;
+  const WindowFootprintCollision unknown(map, costs, body, stop);
+  EXPECT_FALSE(unknown.blocked(a, b));
+}
 
 // Simple wrapper to be able to call a private member
 class LatticeWrap : public nav2_smac_planner::SmacPlannerLattice

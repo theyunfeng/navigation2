@@ -233,11 +233,13 @@ bool NodeLattice::isNodeValid(
     initial_pose._y = this->pose.y - (motion_primitive->poses.back()._y / grid_resolution);
     initial_pose._theta = motion_table.getAngleFromBin(motion_primitive->start_angle);
 
+    const auto * window = collision_checker->windowCollision();
+    GridPose previous{initial_pose._x, initial_pose._y, initial_pose._theta + (is_backwards ? M_PI : 0.0)};
     for (auto it = motion_primitive->poses.begin(); it != motion_primitive->poses.end(); ++it) {
       // poses are in metric coordinates from (0, 0), not grid space yet
       pose_dist = *it - last_pose;
       // Avoid square roots by (hypot(x, y) > res) == (x*x+y*y > diag*diag)
-      if (pose_dist._x * pose_dist._x + pose_dist._y * pose_dist._y > resolution_diag_sq) {
+      if (window || pose_dist._x * pose_dist._x + pose_dist._y * pose_dist._y > resolution_diag_sq) {
         last_pose = *it;
         // Convert primitive pose into grid space if it should be checked
         prim_pose._x = initial_pose._x + (it->_x / grid_resolution);
@@ -256,6 +258,12 @@ bool NodeLattice::isNodeValid(
             traverse_unknown))
         {
           return false;
+        }
+        if (window) {
+          // 原生抽检点之间也可能扫过车角。倒车的起点和中间姿态均已转为实际车头方向。
+          const GridPose next{prim_pose._x, prim_pose._y, prim_pose._theta};
+          if (window->blocked(previous, next)) {return false;}
+          previous = next;
         }
         max_cell_cost = std::max(max_cell_cost, collision_checker->getCost());
       }

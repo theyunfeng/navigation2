@@ -22,6 +22,22 @@
 namespace nav2_smac_planner
 {
 
+/// 连续栅格坐标以 (0, 0) 格心为原点，yaw 为栅格系角度（rad）。
+struct GridPose
+{
+  double x_cells;
+  double y_cells;
+  double yaw_rad;
+};
+
+class WindowCollision
+{
+public:
+  virtual ~WindowCollision() = default;
+  virtual bool blocked(const GridPose & pose) const = 0;
+  virtual bool blocked(const GridPose & from, const GridPose & to) const = 0;
+};
+
 /**
  * @class nav2_smac_planner::GridCollisionChecker
  * @brief A costmap grid collision checker
@@ -94,6 +110,10 @@ public:
    */
   float getCost();
 
+  /// 仅在持有规划器互斥锁的同版窗口搜索期间绑定，规划结束前由调用方解除。
+  void setWindowCollision(const WindowCollision * window) {window_collision_ = window;}
+  const WindowCollision * windowCollision() const {return window_collision_;}
+
   /**
    * @brief Get the angles of the precomputed footprint orientations
    * @return the ordered vector of angles corresponding to footprints
@@ -114,6 +134,7 @@ private:
   bool outsideRange(const unsigned int & max, const float & value);
 
 protected:
+  const WindowCollision * window_collision_{nullptr};
   std::vector<nav2_costmap_2d::Footprint> oriented_footprints_;
   nav2_costmap_2d::Footprint unoriented_footprint_;
   double footprint_cost_;

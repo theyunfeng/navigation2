@@ -101,6 +101,16 @@ bool GridCollisionChecker::inCollision(
     return true;
   }
 
+  if (window_collision_) {
+    // 253 限制规划格心；车身按同窗口的 254/255 精检。软代价取格心，走廊边的 253 不计入整车软代价。
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(angle_bin)) {return true;}
+    const auto p = getWorldCoords(x, y, costmap_).position;
+    unsigned int mx, my;
+    if (!costmap_->worldToMap(p.x, p.y, mx, my)) {return true;}
+    footprint_cost_ = costmap_->getCost(mx, my);
+    const double yaw_rad = angle_bin * (2.0 * M_PI / angles_.size());
+    return footprint_cost_ >= INSCRIBED || window_collision_->blocked({x, y, yaw_rad});
+  }
   if (!footprint_is_radius_) {
     // 多边形外廓与发布的基元使用相同的连续坐标，只有中心格代价查询需要离散化。
     const auto position = getWorldCoords(x, y, costmap_).position;

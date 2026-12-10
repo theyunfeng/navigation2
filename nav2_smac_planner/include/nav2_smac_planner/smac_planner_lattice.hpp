@@ -127,9 +127,13 @@ protected:
   std::mutex _window_mutex;  ///< 只覆盖同版配对，不在搜索期间持有。
   nav2_msgs::msg::Costmap::ConstSharedPtr _window;
   geometry_msgs::msg::PolygonStamped::ConstSharedPtr _window_body;
+  geometry_msgs::msg::PolygonStamped::ConstSharedPtr _window_front_stop;
   rclcpp::Subscription<nav2_msgs::msg::Costmap>::SharedPtr _window_sub;
   rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr _window_body_sub;
+  rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr _window_front_stop_sub;
   rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Header>::SharedPtr _window_ack;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr _blocked_start_pub;
+  void clearBlockedStart();
   nav2_costmap_2d::Costmap2D _window_costmap;
 
   // Dynamic parameters handler

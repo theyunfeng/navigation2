@@ -22,6 +22,7 @@
 #include "Eigen/Core"
 #include "nav2_smac_planner/smac_planner_lattice.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "window_collision.hpp"
 
 // #define BENCHMARK_TESTING
 
@@ -65,6 +66,8 @@ void SmacPlannerLattice::configure(
   if (!_window_topic.empty()) {
     _window_ack = node->create_publisher<std_msgs::msg::Header>(
       _window_topic + "/applied", rclcpp::QoS(1).reliable().transient_local());
+    _blocked_start_pub = node->create_publisher<geometry_msgs::msg::PoseStamped>(
+      _window_topic + "/blocked_start", rclcpp::QoS(1).reliable());
   }
 
   RCLCPP_INFO(_logger, "Configuring %s of type SmacPlannerLattice", name.c_str());
@@ -221,6 +224,8 @@ void SmacPlannerLattice::activate()
   auto node = _node.lock();
   if (_window_ack) {
     _window_ack->on_activate();
+    _blocked_start_pub->on_activate();
+    clearBlockedStart();
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     _window_sub = node->create_subscription<nav2_msgs::msg::Costmap>(
       _window_topic, qos, [this](nav2_msgs::msg::Costmap::ConstSharedPtr msg) {
@@ -259,6 +264,25 @@ void SmacPlannerLattice::activate()
         _window_body = std::move(msg);
         acknowledgeWindow();
       });
+    _window_front_stop_sub = node->create_subscription<geometry_msgs::msg::PolygonStamped>(
+      _window_topic + "/front_stop", qos, [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
+        const auto & p = msg->polygon.points;
+        if (msg->header.frame_id != _costmap_ros->getBaseFrameID() || msg->header.stamp.sec <= 0 ||
+          msg->header.stamp.nanosec >= 1000000000U || (!p.empty() && (p.size() != 4 ||
+          !std::all_of(p.begin(), p.end(), [](const auto & v) {
+            return std::isfinite(v.x) && std::isfinite(v.y) && v.z == 0.0f;
+          }) || p[0].x < 0.0f || p[1].x <= p[0].x || p[0].y >= 0.0f ||
+          p[0].x != p[3].x || p[1].x != p[2].x || p[0].y != p[1].y ||
+          p[2].y != p[3].y || p[2].y != -p[0].y)))
+        {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(_window_mutex);
+        if (_window_front_stop &&
+          rclcpp::Time(msg->header.stamp) <= rclcpp::Time(_window_front_stop->header.stamp)) {return;}
+        _window_front_stop = std::move(msg);
+        acknowledgeWindow();
+      });
   }
   // Add callback for dynamic parameters
   _dyn_params_handler = node->add_on_set_parameters_callback(
@@ -275,10 +299,13 @@ void SmacPlannerLattice::deactivate()
   if (_window_ack) {
     _window_sub.reset();
     _window_body_sub.reset();
+    _window_front_stop_sub.reset();
     std::lock_guard<std::mutex> lock(_window_mutex);
     _window_ack->on_deactivate();
+    _blocked_start_pub->on_deactivate();
     _window.reset();
     _window_body.reset();
+    _window_front_stop.reset();
   }
 }
 
@@ -291,6 +318,7 @@ void SmacPlannerLattice::cleanup()
   _smoother.reset();
   _raw_plan_publisher.reset();
   _window_ack.reset();
+  _blocked_start_pub.reset();
 }
 
 double SmacPlannerLattice::planningResolution() const
@@ -300,7 +328,8 @@ double SmacPlannerLattice::planningResolution() const
 
 void SmacPlannerLattice::acknowledgeWindow()
 {
-  if (_window && _window_body && _window->header.stamp == _window_body->header.stamp &&
+  if (_window && _window_body && _window_front_stop &&
+    _window->header.stamp == _window_body->header.stamp && _window->header.stamp == _window_front_stop->header.stamp &&
     _window_ack && _window_ack->is_activated())
   {
     const auto accepted_ns = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
@@ -308,6 +337,15 @@ void SmacPlannerLattice::acknowledgeWindow()
       rclcpp::Time(_window->header.stamp).nanoseconds(), static_cast<int64_t>(accepted_ns),
       rclcpp::Time(_window->metadata.update_time).nanoseconds());
     _window_ack->publish(_window->header);
+  }
+}
+
+void SmacPlannerLattice::clearBlockedStart()
+{
+  if (_blocked_start_pub && _blocked_start_pub->is_activated()) {
+    geometry_msgs::msg::PoseStamped clear;
+    clear.header.frame_id = _global_frame;
+    _blocked_start_pub->publish(clear);
   }
 }
 
@@ -319,13 +357,15 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
   if (!_window_topic.empty()) {
     nav2_msgs::msg::Costmap::ConstSharedPtr window;
     geometry_msgs::msg::PolygonStamped::ConstSharedPtr body;
+    geometry_msgs::msg::PolygonStamped::ConstSharedPtr front;
     {
       std::lock_guard<std::mutex> lock(_window_mutex);
       window = _window;
       body = _window_body;
+      front = _window_front_stop;
     }
-    if (!window || !body || window->header.stamp != start.header.stamp ||
-      body->header.stamp != start.header.stamp ||
+    if (!window || !body || !front || window->header.stamp != start.header.stamp ||
+      body->header.stamp != start.header.stamp || front->header.stamp != start.header.stamp ||
       std::abs(window->metadata.resolution - planningResolution()) > 1e-6)
     {
       return nav_msgs::msg::Path{};
@@ -338,18 +378,37 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
       _window_costmap.resizeMap(meta.size_x, meta.size_y, planningResolution(), 0.0, 0.0);
     }
     std::copy(window->data.begin(), window->data.end(), _window_costmap.getCharMap());
-    nav2_costmap_2d::Footprint points;
-    points.reserve(body->polygon.points.size());
+    agv_nav_core::avoidance::Footprint box;
     for (const auto & p : body->polygon.points) {
-      geometry_msgs::msg::Point point;
-      // 与车端编译工况一致：加宽后再给实体障碍扫掠留 0.05 m 余量。
-      point.x = p.x + std::copysign(0.05, p.x);
-      point.y = p.y + std::copysign(0.05, p.y);
-      points.push_back(point);
+      box.head_m = std::max(box.head_m, static_cast<double>(p.x));
+      box.tail_m = std::max(box.tail_m, -static_cast<double>(p.x));
+      box.half_width_m = std::max(box.half_width_m, std::abs(static_cast<double>(p.y)));
     }
-    // 局部图的膨胀基于传感器图的外廓，不能据此跳过规划外廓的碰撞检查。
-    _collision_checker.setFootprint(points, false, 0.0);
-    return planOnCostmap(start, goal, &_window_costmap, &meta.origin);
+    if (box.head_m <= 0.0 || box.tail_m <= 0.0 || box.half_width_m <= 0.0) {
+      return nav_msgs::msg::Path{};
+    }
+    std::optional<WindowFootprintCollision::FrontStop> front_stop;
+    const auto & p = front->polygon.points;
+    if (!p.empty()) {
+      if (p[0].x != box.head_m) {return nav_msgs::msg::Path{};}
+      front_stop = WindowFootprintCollision::FrontStop{static_cast<double>(p[1].x) - p[0].x,
+        2.0 * p[2].y};
+    }
+    const WindowFootprintCollision collision(_window_costmap, window->data, box, front_stop);
+    // createPlan 已持有规划器锁，绑定只活过本次请求，包括 A*、解析接头和平滑后的检验。
+    const struct ResetWindow {
+      GridCollisionChecker & checker;
+      ~ResetWindow() {checker.setWindowCollision(nullptr);}
+    } reset{_collision_checker};
+    _collision_checker.setWindowCollision(&collision);
+    auto plan = planOnCostmap(start, goal, &_window_costmap, &meta.origin);
+    if (front_stop) {
+      RCLCPP_INFO(_logger, "Planning window front stop: revision=%" PRId64
+        " depth_m=%.3f width_m=%.3f rejected=%zu result_poses=%zu",
+        rclcpp::Time(window->header.stamp).nanoseconds(), front_stop->depth_m, front_stop->width_m,
+        collision.frontStopRejections(), plan.poses.size());
+    }
+    return plan;
   }
 
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(_costmap->getMutex()));
@@ -400,6 +459,28 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
       _raw_plan_publisher->publish(path);
     }
   };
+  const auto * window = _collision_checker.windowCollision();
+  const auto clearWindowPath = [&](const nav_msgs::msg::Path & path) {
+    if (!window) {return true;}
+    if (path.poses.empty()) {return false;}
+    const double res = costmap->getResolution();
+    GridPose previous{};
+    for (std::size_t i = 0; i < path.poses.size(); ++i) {
+      const auto & p = path.poses[i].pose;
+      unsigned int col, row;
+      if (!std::isfinite(p.position.x) || !std::isfinite(p.position.y) ||
+        !costmap->worldToMap(p.position.x, p.position.y, col, row) ||
+        costmap->getCost(col, row) >= INSCRIBED)
+      {
+        return false;
+      }
+      const GridPose at{(p.position.x - costmap->getOriginX()) / res - 0.5,
+        (p.position.y - costmap->getOriginY()) / res - 0.5, tf2::getYaw(p.orientation)};
+      if (i == 0 ? window->blocked(at) : window->blocked(previous, at)) {return false;}
+      previous = at;
+    }
+    return true;
+  };
 
   // Set starting point, in A* bin search coordinates
   unsigned int mx_start, my_start, mx_goal, my_goal;
@@ -441,6 +522,7 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
     pose.pose = grid_start;
     pose.pose.orientation = grid_goal.orientation;
     plan.poses.push_back(pose);
+    if (!clearWindowPath(plan)) {plan.poses.clear();}
 
     // Publish raw path for debug
     publishRaw(plan);
@@ -463,6 +545,10 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
         error = std::string("exceeded maximum iterations");
       }
     }
+  } catch (const StartOccupied & e) {
+    // Humble 的 ComputePathToPose 无分类结果，回执沿用请求的窗口版本和未取整的 map 系起点。
+    if (map_from_grid && _blocked_start_pub) {_blocked_start_pub->publish(start);}
+    error = e.what();
   } catch (const std::runtime_error & e) {
     error = "invalid use: ";
     error += e.what();
@@ -498,6 +584,11 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
 
   // Publish raw path for debug
   publishRaw(plan);
+  if (!clearWindowPath(plan)) {
+    RCLCPP_WARN_THROTTLE(_logger, *_clock, 1000, "%s: returned lattice intervals are blocked in the planning window", _name.c_str());
+    plan.poses.clear();
+    return plan;
+  }
 
   // Find how much time we have left to do smoothing
   steady_clock::time_point b = steady_clock::now();
@@ -511,7 +602,15 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
 
   // Smooth plan
   if (_smoother && num_iterations > 1) {
-    _smoother->smooth(plan, costmap, time_remaining);
+    if (window) {
+      // 平滑改变曲线几何。只有重新通过同窗检查才使用平滑结果，否则交付已核验的原基元点列。
+      auto smoothed = plan;
+      if (_smoother->smooth(smoothed, costmap, time_remaining) && clearWindowPath(smoothed)) {
+        plan = std::move(smoothed);
+      }
+    } else {
+      _smoother->smooth(plan, costmap, time_remaining);
+    }
   }
 
 #ifdef BENCHMARK_TESTING
@@ -621,6 +720,7 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
       }
     } else if (type == ParameterType::PARAMETER_STRING) {
       if (name == _name + ".lattice_filepath") {
+        clearBlockedStart();
         reinit_a_star = true;
         if (_smoother) {
           reinit_smoother = true;
