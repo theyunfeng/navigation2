@@ -21,6 +21,7 @@
 
 #include "Eigen/Core"
 #include "nav2_smac_planner/smac_planner_lattice.hpp"
+#include "nav2_smac_planner/window_guidance.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 // #define BENCHMARK_TESTING
@@ -340,16 +341,21 @@ nav_msgs::msg::Path SmacPlannerLattice::createPlan(
     std::copy(window->data.begin(), window->data.end(), _window_costmap.getCharMap());
     nav2_costmap_2d::Footprint points;
     points.reserve(body->polygon.points.size());
+    double half_length_m = 0.0;
+    double half_width_m = 0.0;
     for (const auto & p : body->polygon.points) {
       geometry_msgs::msg::Point point;
       // 与车端编译工况一致：加宽后再给实体障碍扫掠留 0.05 m 余量。
       point.x = p.x + std::copysign(0.05, p.x);
       point.y = p.y + std::copysign(0.05, p.y);
+      half_length_m = std::max(half_length_m, std::abs(point.x));
+      half_width_m = std::max(half_width_m, std::abs(point.y));
       points.push_back(point);
     }
     // 局部图的膨胀基于传感器图的外廓，不能据此跳过规划外廓的碰撞检查。
     _collision_checker.setFootprint(points, false, 0.0);
-    return planOnCostmap(start, goal, &_window_costmap, &meta.origin);
+    return planOnCostmap(
+      start, goal, &_window_costmap, &meta.origin, half_length_m, half_width_m);
   }
 
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(_costmap->getMutex()));
@@ -364,11 +370,12 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
   const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal,
   nav2_costmap_2d::Costmap2D * costmap,
-  const geometry_msgs::msg::Pose * map_from_grid)
+  const geometry_msgs::msg::Pose * map_from_grid,
+  double window_half_length_m,
+  double window_half_width_m)
 {
   const auto a = steady_clock::now();
   _collision_checker.setCostmap(costmap);
-  _a_star->setCollisionChecker(&_collision_checker);
   auto grid_start = start.pose, grid_goal = goal.pose;
   tf2::Transform output_transform;
   if (map_from_grid) {
@@ -412,14 +419,8 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
   }
   unsigned int start_bin =
     NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(grid_start.orientation));
-  _a_star->setStart(
-    mx_start, my_start, start_bin);
-
-  // Set goal point, in A* bin search coordinates
   unsigned int goal_bin =
     NodeLattice::motion_table.getClosestAngularBin(tf2::getYaw(grid_goal.orientation));
-  _a_star->setGoal(
-    mx_goal, my_goal, goal_bin);
 
   // Setup message
   nav_msgs::msg::Path plan;
@@ -454,9 +455,40 @@ nav_msgs::msg::Path SmacPlannerLattice::planOnCostmap(
   int num_iterations = 0;
   std::string error;
   try {
-    if (!_a_star->createPath(
-        path, num_iterations, _tolerance / static_cast<float>(costmap->getResolution())))
-    {
+    bool found = false;
+    const float tol_cells = _tolerance / static_cast<float>(costmap->getResolution());
+    if (map_from_grid && window_half_length_m > 0.0 && window_half_width_m > 0.0) {
+      float lookup_table_dim = static_cast<float>(
+        static_cast<int>(static_cast<float>(_lookup_table_size) /
+        static_cast<float>(planningResolution())));
+      if (static_cast<int>(lookup_table_dim) % 2 == 0) {
+        lookup_table_dim += 1.0f;
+      }
+      WindowGuidanceRequest req;
+      req.allow_unknown = _allow_unknown;
+      req.max_iterations = _max_iterations;
+      req.max_on_approach_iterations = _max_on_approach_iterations;
+      req.max_planning_time_s = _max_planning_time;
+      req.lookup_table_dim = lookup_table_dim;
+      req.num_headings = _metadata.number_of_headings;
+      req.tolerance_cells = tol_cells;
+      req.half_length_m = window_half_length_m;
+      req.half_width_m = window_half_width_m;
+      req.start_x = mx_start;
+      req.start_y = my_start;
+      req.start_bin = start_bin;
+      req.goal_x = mx_goal;
+      req.goal_y = my_goal;
+      req.goal_bin = goal_bin;
+      found = searchWindowWithGuidance(
+        *_a_star, _collision_checker, *costmap, req, path, num_iterations);
+    } else {
+      _a_star->setCollisionChecker(&_collision_checker);
+      _a_star->setStart(mx_start, my_start, start_bin);
+      _a_star->setGoal(mx_goal, my_goal, goal_bin);
+      found = _a_star->createPath(path, num_iterations, tol_cells);
+    }
+    if (!found) {
       if (num_iterations < _a_star->getMaxIterations()) {
         error = std::string("no valid path found");
       } else {

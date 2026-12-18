@@ -91,7 +91,8 @@ public:
 protected:
   nav_msgs::msg::Path planOnCostmap(
     const geometry_msgs::msg::PoseStamped & start, const geometry_msgs::msg::PoseStamped & goal,
-    nav2_costmap_2d::Costmap2D * costmap, const geometry_msgs::msg::Pose * map_from_grid = nullptr);
+    nav2_costmap_2d::Costmap2D * costmap, const geometry_msgs::msg::Pose * map_from_grid = nullptr,
+    double window_half_length_m = 0.0, double window_half_width_m = 0.0);
   void acknowledgeWindow(); ///< 调用方持 _window_mutex。
   double planningResolution() const;
 
